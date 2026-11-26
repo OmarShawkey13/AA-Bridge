@@ -3,6 +3,7 @@ package dev.caraalink.link
 import android.content.res.Resources
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import android.view.MotionEvent
 import dev.caraalink.diagnostics.DiagnosticLogger
 import dev.caraalink.usb.UsbAccessoryConnection
@@ -73,8 +74,13 @@ class QdReader(
             while (start < buf.size && buf[start] == 0.toByte()) start++
             val magic = indexOfMagic(start)
             if (magic < 0) {
-                if (start < buf.size) onJunk(buf.copyOfRange(start, buf.size))
-                buf = ByteArray(0)
+                // USB reads can split the magic across chunks. Keep its partial prefix.
+                val suffix = (minOf(3, buf.size - start) downTo 1).firstOrNull { length ->
+                    (0 until length).all { i -> buf[buf.size - length + i] == MAGIC_BYTES[i] }
+                } ?: 0
+                val end = buf.size - suffix
+                if (start < end) onJunk(buf.copyOfRange(start, end))
+                buf = buf.copyOfRange(end, buf.size)
                 return
             }
             if (magic > start) onJunk(buf.copyOfRange(start, magic))
@@ -102,6 +108,7 @@ class QdReader(
     }
 
     companion object {
+        private val MAGIC_BYTES = byteArrayOf(0x35, 0x41, 0x35, 0x41)
         private const val MAX_FRAME = 4 * 1024 * 1024
     }
 }
@@ -122,7 +129,7 @@ class QdTransport(
     private val closed = AtomicBoolean()
     private var writer: Thread? = null
     private var timer: Thread? = null
-    private val startedAt = System.currentTimeMillis()
+    private val startedAt = SystemClock.elapsedRealtime()
     @Volatile private var lastReadAt = startedAt
     @Volatile private var reads = 0
     @Volatile private var writeSince = 0L
@@ -138,6 +145,9 @@ class QdTransport(
     private var bitRate = 0
     private var interval = 0
     private var configured = false
+    private var videoArgsAt: Long? = null
+    private var receivedVideoControl = false
+    private var videoOpen = false
     private var touches = 0
     @Volatile private var framesSent = 0L
     @Volatile private var videoBytes = 0L
@@ -187,7 +197,7 @@ class QdTransport(
         try {
             while (!closed.get()) {
                 val f = queue.take()
-                writeSince = System.currentTimeMillis()
+                writeSince = SystemClock.elapsedRealtime()
                 conn.output.write(f.bytes)
                 writeSince = 0L
                 backlog.addAndGet(-f.bytes.size)
@@ -209,7 +219,7 @@ class QdTransport(
                     return
                 }
                 if (n == 0) continue
-                lastReadAt = System.currentTimeMillis()
+                lastReadAt = SystemClock.elapsedRealtime()
                 if (++reads <= RAW_READS_LOGGED) logger.logBytes("QD RX raw #$reads", buf, n)
                 reader.feed(buf, n)
             }
@@ -228,7 +238,8 @@ class QdTransport(
                 // QDLink: heartbeat every 3 s, the first after 1 s, before the car has said anything.
                 if (tick % 3 == 1) sendJson(QdFrames.TYPE_CMD, """{"CMD":"HEARTBEAT"}""", log = tick == 1)
                 if (whitelist) sendJson(QdFrames.TYPE_APP, WHITELIST_ON, log = false)
-                val silentMs = System.currentTimeMillis() - lastReadAt
+                val now = SystemClock.elapsedRealtime()
+                val silentMs = now - lastReadAt
                 if (silentMs >= SILENCE_MS && !silent) {
                     silent = true
                     logger.log("QD: no bytes from the car for ${silentMs / 1000}s (reads=$reads)")
@@ -237,7 +248,7 @@ class QdTransport(
                     logger.log("QD: the car is sending again")
                 }
                 if (tick % 10 == 0) logger.log("QD stats: reads=$reads videoFrames=$framesSent videoBytes=$videoBytes backlog=${backlog.get()}")
-                watchdog(System.currentTimeMillis(), startedAt, lastReadAt, reads > 0, carInfo, writeSince)?.let {
+                watchdog(now, startedAt, lastReadAt, reads > 0, carInfo, writeSince)?.let {
                     stop(it)
                     return
                 }
@@ -263,12 +274,23 @@ class QdTransport(
     private fun onCommand(msg: JSONObject) {
         val para = msg.optJSONObject("PARA") ?: JSONObject()
         when (msg.optString("CMD")) {
-            "HEARTBEAT" -> if (!carInfo) resendAppStatus()
+            "HEARTBEAT" -> {
+                if (!carInfo) resendAppStatus()
+                val argsAt = videoArgsAt
+                // Some sessions stay alive after VIDEO_ARGS but never send PlayStatus.
+                // Wait through the normal startup window before trying the first keyframe.
+                if (argsAt != null && !receivedVideoControl && !videoOpen &&
+                    SystemClock.elapsedRealtime() - argsAt >= VIDEO_START_GRACE_MS
+                ) {
+                    logger.log("QD: no VIDEO_CTRL after VIDEO_ARGS; starting video on heartbeat")
+                    openVideo()
+                }
+            }
             "CAR_INFO" -> {
                 carInfo = true
                 val w = para.optInt("CarWidth")
                 val h = para.optInt("CarHeight")
-                if (w > 0 || h > 0) {
+                if (w > 0 && h > 0) {
                     carW = even(maxOf(w, h))
                     carH = even(minOf(w, h))
                 }
@@ -281,6 +303,7 @@ class QdTransport(
                 whitelist = whitelistWanted
             }
             "VIDEO_ARGS" -> {
+                if (videoArgsAt == null) videoArgsAt = SystemClock.elapsedRealtime()
                 encodingType = para.optInt("EncodingType").takeIf { it > 0 } ?: 3
                 fps = para.optInt("FrameRate")
                 bitRate = para.optInt("BitRate")
@@ -289,9 +312,19 @@ class QdTransport(
                     .put("ChannelConfig", 1).put("AudioFormat", 16))
                 configure()
             }
-            "VIDEO_CTRL" -> if (para.optInt("PlayStatus") == 1) {
-                if (!configured) configure()
-                host.onDataStreamOpen(video)
+            "VIDEO_CTRL" -> when (para.optInt("PlayStatus", -1)) {
+                1 -> {
+                    receivedVideoControl = true
+                    openVideo()
+                }
+                0 -> {
+                    receivedVideoControl = true
+                    if (videoOpen) {
+                        videoOpen = false
+                        host.onDataStreamClosed(video)
+                        video.clearBacklog()
+                    }
+                }
             }
             "KEY_FRAME_REQ" -> host.onStartVideo()
             "LAND_MODE_REQ" -> sendCmd("LAND_MODE_RSP", JSONObject().put("Orientation", para.optInt("Orientation"))
@@ -299,9 +332,16 @@ class QdTransport(
         }
     }
 
+    private fun openVideo() {
+        if (closed.get() || videoOpen) return
+        if (!configured) configure()
+        host.onDataStreamOpen(video)
+        videoOpen = true
+    }
+
     /** The car is alive but missed our AppStatus: send it again, a few times at most. */
     private fun resendAppStatus() {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (appStatusResends >= APP_STATUS_RESENDS || now - appStatusAt < APP_STATUS_GAP_MS) return
         appStatusResends++
         appStatusAt = now
@@ -396,6 +436,7 @@ class QdTransport(
         private const val RAW_READS_LOGGED = 12
         private const val TOUCHES_LOGGED = 200
         private const val SILENCE_MS = 5_000L
+        private const val VIDEO_START_GRACE_MS = 3_000L
         private const val WHITELIST_ON = """{"AppID":"Mirror","FunctionID":"WhitelistAppOn","Para":{"WhitelistAppOn":1}}"""
 
         private const val APP_STATUS_RESENDS = 3

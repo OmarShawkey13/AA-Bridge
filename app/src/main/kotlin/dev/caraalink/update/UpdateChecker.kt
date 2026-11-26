@@ -16,7 +16,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import dev.caraalink.BuildConfig
 import dev.caraalink.diagnostics.DiagnosticLogger
-import dev.caraalink.settings.AppSettings
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -37,12 +36,6 @@ object UpdateChecker {
     private data class UpdateInfo(val title: String, val htmlUrl: String, val apkUrl: String?)
 
     private fun logger(context: Context) = DiagnosticLogger(context, "update-checker")
-
-    /** Called from MainActivity.onCreate() -- silent unless something newer actually exists. */
-    fun checkIfDue(context: Context) {
-        if (!AppSettings.updateAutoCheck(context)) return
-        checkNow(context, manual = false)
-    }
 
     /** [manual] controls whether a "you're up to date" / error Toast shows; a found update always prompts. */
     fun checkNow(context: Context, manual: Boolean) {

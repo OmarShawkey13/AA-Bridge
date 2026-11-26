@@ -1,13 +1,31 @@
 import java.util.Properties
+import java.io.File
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 /** Release signing comes from the gitignored keystore.properties. Without it, release builds come out unsigned. */
 val releaseKeys = rootProject.file("keystore.properties").takeIf { it.exists() }?.let { file ->
     Properties().apply { file.inputStream().use { load(it) } }
+}
+val releaseStoreFile = releaseKeys?.getProperty("storeFile")
+    ?.takeIf { it.isNotBlank() }
+    ?.let { path ->
+        val file = File(path)
+        if (file.isAbsolute) file else rootProject.file(path)
+    }
+
+if (releaseKeys != null) {
+    val requiredProperties = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    val missingProperties = requiredProperties.filter { releaseKeys.getProperty(it).isNullOrBlank() }
+    require(missingProperties.isEmpty()) {
+        "keystore.properties is missing required properties: ${missingProperties.joinToString()}"
+    }
+    require(releaseStoreFile?.isFile == true) {
+        "The storeFile in keystore.properties does not point to an existing keystore: ${releaseKeys.getProperty("storeFile")}"
+    }
 }
 
 /** Short commit this build was made from, written to the diagnostic log. */
@@ -17,7 +35,8 @@ fun gitSha(): String = runCatching {
 
 android {
     namespace = "dev.caraalink"
-    compileSdk = 34
+    compileSdk = 37
+    compileSdkMinor = 1
 
     defaultConfig {
         applicationId = "io.github.alimorgaan.aabridge"
@@ -33,10 +52,6 @@ android {
         compose = true
     }
 
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.14"
-    }
-
     signingConfigs {
         // Committed on purpose (see .gitignore) so every debug build --
         // local, CI, anyone's machine -- signs with the same key. Without
@@ -50,7 +65,7 @@ android {
             keyPassword = "android"
         }
         if (releaseKeys != null) create("release") {
-            storeFile = file(releaseKeys.getProperty("storeFile"))
+            storeFile = requireNotNull(releaseStoreFile)
             storePassword = releaseKeys.getProperty("storePassword")
             keyAlias = releaseKeys.getProperty("keyAlias")
             keyPassword = releaseKeys.getProperty("keyPassword")
@@ -60,7 +75,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.findByName("release")
+            if (releaseKeys != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -69,24 +86,22 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
 }
 
 dependencies {
     implementation(project(":protocol"))
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.preference:preference-ktx:1.2.1")
-    implementation("com.google.android.material:material:1.12.0")
-    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation("com.google.android.material:material:1.14.0")
+    implementation(platform("androidx.compose:compose-bom:2026.11.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core-android")
     implementation("androidx.compose.ui:ui-tooling-preview")
-    implementation("androidx.activity:activity-compose:1.9.0")
+    implementation("androidx.activity:activity-compose:1.13.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.mockito:mockito-core:5.11.0")
+    testImplementation("org.mockito:mockito-core:5.24.0")
 }

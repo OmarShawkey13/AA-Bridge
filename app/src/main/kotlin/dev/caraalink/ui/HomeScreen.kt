@@ -43,6 +43,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -131,7 +134,8 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenNearby: () -> Unit) {
     val serverRunning = rememberServerRunning()
     val connection = rememberConnection()
     val carConnected = connection.phase.isCarConnected()
-    val state = homeState(serverRunning, carConnected, connection.wireless)
+    val state = homeState(serverRunning, connection)
+    val cable = connection.link == CarLink.CABLE
     val searchName = carToRetry(connection, AppSettings.wirelessCar(context))?.name
     val carName = connection.carName ?: searchName ?: stringResource(R.string.state_connected)
     val alert = state == HomeState.NEEDS_TAP || state == HomeState.NOT_FOUND || state == HomeState.WIFI_OFF
@@ -154,12 +158,13 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenNearby: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Spacer(Modifier.height(20.dp))
-            val car = painterResource(R.drawable.ic_car)
+            val car = painterResource(if (cable) R.drawable.ic_usb else R.drawable.ic_car)
             val warning = rememberVectorPainter(Icons.Rounded.Warning)
             when (state) {
                 HomeState.READY -> StatusRing(RingMode.IDLE, car, stringResource(R.string.ring_ready))
                 HomeState.SEARCHING -> StatusRing(RingMode.SPIN, car, stringResource(R.string.ring_searching))
                 HomeState.CONNECTING -> StatusRing(RingMode.SPIN, car, stringResource(R.string.ring_connecting))
+                HomeState.RECONNECTING -> StatusRing(RingMode.SPIN, car, stringResource(R.string.home_cable_reconnecting_title))
                 HomeState.CONNECTED -> StatusRing(RingMode.FULL, car, stringResource(R.string.ring_connected))
                 HomeState.NEEDS_TAP -> StatusRing(RingMode.ALERT, painterResource(R.drawable.ic_touch_app), stringResource(R.string.ring_needs_tap))
                 HomeState.NOT_FOUND -> StatusRing(RingMode.ALERT, warning, stringResource(R.string.ring_not_found))
@@ -170,7 +175,9 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenNearby: () -> Unit) {
                 HomeState.READY -> stringResource(R.string.home_ready_title)
                 HomeState.NEEDS_TAP -> stringResource(R.string.home_needs_tap_title)
                 HomeState.CONNECTED -> carName
-                HomeState.SEARCHING, HomeState.CONNECTING -> searchName ?: stringResource(R.string.nearby_your_car)
+                HomeState.SEARCHING, HomeState.CONNECTING -> if (cable) stringResource(R.string.home_connecting_title)
+                    else searchName ?: stringResource(R.string.nearby_your_car)
+                HomeState.RECONNECTING -> stringResource(R.string.home_cable_reconnecting_title)
                 HomeState.NOT_FOUND -> if (connection.wireless == WirelessPhase.FAILED) {
                     stringResource(R.string.home_failed_title, searchName ?: "")
                 } else {
@@ -183,13 +190,19 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenNearby: () -> Unit) {
                 HomeState.NEEDS_TAP -> R.string.home_needs_tap_body
                 HomeState.CONNECTED -> R.string.home_connected_body
                 HomeState.SEARCHING -> R.string.home_searching_body
-                HomeState.CONNECTING -> R.string.home_connecting_body
+                HomeState.CONNECTING -> if (cable) R.string.home_cable_connecting_body else R.string.home_connecting_body
+                HomeState.RECONNECTING -> R.string.home_cable_reconnecting_body
                 HomeState.NOT_FOUND -> R.string.home_not_found_body
                 HomeState.WIFI_OFF -> R.string.home_wifi_off_body
             }
-            Text(title, style = MaterialTheme.typography.headlineMedium, color = Dash.Text, textAlign = TextAlign.Center)
-            Spacer(Modifier.height(6.dp))
-            Text(stringResource(body), style = MaterialTheme.typography.bodyLarge, color = Dash.Muted, textAlign = TextAlign.Center)
+            Column(
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(title, style = MaterialTheme.typography.headlineMedium, color = Dash.Text, textAlign = TextAlign.Center)
+                Spacer(Modifier.height(8.dp))
+                Text(stringResource(body), style = MaterialTheme.typography.bodyLarge, color = Dash.Muted, textAlign = TextAlign.Center)
+            }
             if (state == HomeState.NEEDS_TAP) {
                 Spacer(Modifier.height(20.dp))
                 MenuHint(stringResource(R.string.menu_start_server))
@@ -200,25 +213,25 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenNearby: () -> Unit) {
             Spacer(Modifier.height(24.dp))
         }
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(36.dp, Alignment.CenterHorizontally)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 Telltale(painterResource(R.drawable.ic_server), stringResource(R.string.tile_server), if (serverRunning) Lamp.ON else Lamp.ALERT)
-                val cable = carConnected && connection.link == CarLink.CABLE
                 Telltale(
                     painterResource(if (cable) R.drawable.ic_usb else R.drawable.ic_wifi),
                     stringResource(
                         when {
-                            !carConnected -> R.string.tile_link
                             cable -> R.string.link_cable_short
+                            !carConnected -> R.string.tile_link
                             else -> R.string.link_wireless_short
                         },
                     ),
                     when {
+                        state == HomeState.RECONNECTING -> Lamp.ALERT
                         carConnected -> Lamp.ON
                         state == HomeState.WIFI_OFF -> Lamp.ALERT
                         else -> Lamp.OFF
                     },
                 )
-                Telltale(painterResource(R.drawable.ic_car), stringResource(R.string.tile_car), if (carConnected) Lamp.ON else Lamp.OFF)
+                Telltale(painterResource(R.drawable.ic_car), stringResource(R.string.tile_car), if (state == HomeState.CONNECTED) Lamp.ON else Lamp.OFF)
             }
             Spacer(Modifier.height(16.dp))
             HomeActions(state, connection, onOpenNearby)
@@ -233,7 +246,10 @@ private fun HomeActions(state: HomeState, connection: ConnectionSnapshot, onOpen
     val context = LocalContext.current
     when (state) {
         HomeState.READY -> GlowButton(stringResource(R.string.home_connect_wireless), onOpenNearby)
-        HomeState.SEARCHING, HomeState.CONNECTING -> DashLink(stringResource(R.string.home_use_another_car), onOpenNearby)
+        HomeState.SEARCHING, HomeState.CONNECTING -> if (connection.link != CarLink.CABLE) {
+            DashLink(stringResource(R.string.home_use_another_car), onOpenNearby)
+        }
+        HomeState.RECONNECTING -> DashLink(stringResource(R.string.fgs_stop)) { stopLink(context) }
         HomeState.CONNECTED -> if (connection.link == CarLink.WIRELESS) DashLink(stringResource(R.string.home_disconnect)) { stopLink(context) }
         HomeState.NEEDS_TAP -> AmberButton(stringResource(R.string.open_aa), { AndroidAutoServer.openSettings(context) })
         HomeState.NOT_FOUND -> {

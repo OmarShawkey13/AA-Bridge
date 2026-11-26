@@ -156,6 +156,9 @@ class UsbLinkForegroundService : Service() {
             return
         }
         Log.i(TAG, "handleStart: ${intent.action} with accessory=${accessory.manufacturer}/${accessory.model}")
+        if (intent.action == ACTION_START_SESSION && accessory == pendingAccessory &&
+            session != null && detachStopRunnable == null && ConnectionStateHolder.snapshot.link == CarLink.CABLE
+        ) return
         pendingAccessory = accessory
         // The cable wins: drop any wireless search before the cable session starts.
         closeWireless(disconnect = true)
@@ -221,11 +224,13 @@ class UsbLinkForegroundService : Service() {
         sniffer?.stop()
         adbProbe?.stop()
         session?.stop()
-        val s = CarSession(this, accessory) { reason ->
+        lateinit var s: CarSession
+        s = CarSession(this, accessory) { reason ->
             handler.post {
+                if (session !== s) return@post
                 Log.i(TAG, "session ended: $reason")
                 session = null
-                if (!stopping && isTransportIoFailure(reason) && pendingAccessory != null) {
+                if (!stopping && CarSession.isTransportFailure(reason) && pendingAccessory != null) {
                     scheduleTransportReconnect()
                 } else {
                     stopSelfCleanly()
@@ -255,9 +260,14 @@ class UsbLinkForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        transportReconnectRunnable?.let { handler.removeCallbacks(it) }
+        transportReconnectRunnable = null
         closeWireless(disconnect = true)
         session?.stop()
         session = null
+        if (pendingAccessory?.manufacturer == QdTransport.MANUFACTURER) {
+            dev.caraalink.aa.AaSessionProbe.active?.stop()
+        }
         ConnectionStateHolder.removeListener(stateListener)
         detachStopRunnable?.let { handler.removeCallbacks(it) }
         detachStopRunnable = null
@@ -502,27 +512,42 @@ class UsbLinkForegroundService : Service() {
         runCatching { getSystemService(NotificationManager::class.java).notify(OPEN_TO_RECONNECT_ID, n) }
     }
 
-    /** Transport-level read/write failure, as opposed to a clean close or a real unplug. */
-    private fun isTransportIoFailure(reason: String): Boolean =
-        reason.contains("read failed", ignoreCase = true) || reason.contains("write failed", ignoreCase = true) ||
-            reason.startsWith("watchdog")
-
     private fun scheduleTransportReconnect() {
         val accessory = pendingAccessory ?: return
         val qd = accessory.manufacturer == QdTransport.MANUFACTURER
-        // QDLink keeps trying while plugged in; an unplug still stops the service through detachReceiver.
-        if (!qd && transportReconnectAttempts >= MAX_TRANSPORT_RECONNECT_ATTEMPTS) {
+        val maxAttempts = if (qd) QD_RECONNECT_DELAYS_MS.size else MAX_TRANSPORT_RECONNECT_ATTEMPTS
+        if (transportReconnectAttempts >= maxAttempts) {
             Log.w(TAG, "scheduleTransportReconnect: giving up after $transportReconnectAttempts attempts")
             stopSelfCleanly()
             return
         }
         transportReconnectAttempts++
-        val delayMs = if (qd) QD_RECONNECT_DELAYS_MS[minOf(transportReconnectAttempts, QD_RECONNECT_DELAYS_MS.size) - 1]
+        ConnectionStateHolder.update {
+            it.copy(phase = ConnectionPhase.RECONNECTING, reconnectAttempts = transportReconnectAttempts)
+        }
+        val delayMs = if (qd) QD_RECONNECT_DELAYS_MS[transportReconnectAttempts - 1]
             else TRANSPORT_RECONNECT_BASE_DELAY_MS * (1L shl (transportReconnectAttempts - 1))
         Log.i(TAG, "scheduleTransportReconnect: attempt $transportReconnectAttempts in ${delayMs}ms")
         val runnable = Runnable {
             transportReconnectRunnable = null
-            if (!stopping) beginSession(accessory)
+            if (stopping || pendingAccessory != accessory || session != null) return@Runnable
+            if (!qd) {
+                beginSession(accessory)
+                return@Runnable
+            }
+            val manager = getSystemService(UsbManager::class.java)
+            val attached = manager.accessoryList?.firstOrNull { it == accessory }
+            if (attached == null || !manager.hasPermission(attached)) {
+                if (detachStopRunnable == null && attached == null) {
+                    Log.i(TAG, "QD reconnect: waiting for accessory to reappear")
+                }
+                scheduleTransportReconnect()
+                return@Runnable
+            }
+            detachStopRunnable?.let { handler.removeCallbacks(it) }
+            detachStopRunnable = null
+            pendingAccessory = attached
+            beginSession(attached)
         }
         transportReconnectRunnable = runnable
         handler.postDelayed(runnable, delayMs)
@@ -552,7 +577,12 @@ class UsbLinkForegroundService : Service() {
         // Searching phases end with the service; NOT_FOUND, FAILED and WIFI_OFF stay for Home.
         ConnectionStateHolder.update {
             val active = it.wireless == WirelessPhase.SEARCHING || it.wireless == WirelessPhase.CONNECTING || it.wireless == WirelessPhase.RECONNECTING
-            it.copy(link = CarLink.NONE, wireless = if (active) WirelessPhase.IDLE else it.wireless)
+            it.copy(
+                link = CarLink.NONE,
+                phase = if (it.phase == ConnectionPhase.RECONNECTING) ConnectionPhase.DISCONNECTED else it.phase,
+                reconnectAttempts = 0,
+                wireless = if (active) WirelessPhase.IDLE else it.wireless,
+            )
         }
         sniffer?.stop()
         adbProbe?.stop()
@@ -623,7 +653,7 @@ class UsbLinkForegroundService : Service() {
 
     private fun cableStatus(snapshot: ConnectionSnapshot): String = when (snapshot.phase) {
         ConnectionPhase.STREAMING -> getString(R.string.fgs_connected)
-        ConnectionPhase.ERROR -> getString(R.string.fgs_problem)
+        ConnectionPhase.ERROR, ConnectionPhase.RECONNECTING -> getString(R.string.fgs_problem)
         ConnectionPhase.SNIFFING -> "Diagnostic sniffer running (${snapshot.bytesRead} bytes)"
         else -> getString(R.string.fgs_connecting)
     }

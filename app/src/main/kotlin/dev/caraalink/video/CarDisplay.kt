@@ -104,10 +104,12 @@ class CarDisplay(
     private fun aaPresentation(display: Display): Presentation {
         val (w, h) = aaVideoSize!!
         val (wm, hm) = aaMargin
+        val onSurface = aaOnSurface
+        val onTouch = aaOnTouch
         return AaCarPresentation(
             context, display, w, h, wm, hm,
-            onSurface = { s -> aaOnSurface?.invoke(s) },
-            onTouch = { pointers, actionIndex, action -> aaOnTouch?.invoke(pointers, actionIndex, action) },
+            onSurface = { s -> onSurface?.invoke(s) },
+            onTouch = { pointers, actionIndex, action -> onTouch?.invoke(pointers, actionIndex, action) },
         )
     }
 

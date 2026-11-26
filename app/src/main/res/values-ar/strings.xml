@@ -19,6 +19,9 @@
     <string name="home_use_another_car">استخدام سيارة أخرى</string>
     <string name="home_connecting_title">جارٍ الاتصال…</string>
     <string name="home_connecting_body">سيظهر Android Auto على شاشة سيارتك.</string>
+    <string name="home_cable_connecting_body">تم اكتشاف كابل USB. اتركه متصلًا حتى تتصل شاشة السيارة.</string>
+    <string name="home_cable_reconnecting_title">جارٍ إعادة الاتصال عبر USB…</string>
+    <string name="home_cable_reconnecting_body">اترك الكابل متصلًا. سيحاول التطبيق استعادة العرض على شاشة السيارة.</string>
     <string name="home_not_found_title">لم نعثر على سيارتك</string>
     <string name="home_failed_title">تعذّر الاتصال بـ %1$s</string>
     <string name="home_not_found_body">تأكد أن شاشة السيارة تعمل وتعرض صفحة ربط الهاتف، وأن هاتفك قريب منها.</string>

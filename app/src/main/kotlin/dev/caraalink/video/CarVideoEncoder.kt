@@ -22,14 +22,17 @@ class CarVideoEncoder(
     private val onFrame: (data: ByteArray, isConfig: Boolean, isKey: Boolean) -> Unit,
     /** The session log file; some phones (vivo) cut off the app's logcat seconds after launch. */
     private val log: (String) -> Unit,
+    private val preferPlainLegacyConfig: Boolean = false,
 ) {
-    private val thread = HandlerThread("CarVideoEncoder", Process.THREAD_PRIORITY_URGENT_DISPLAY).also { it.start() }
     private val codec: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+    private val thread = HandlerThread("CarVideoEncoder", Process.THREAD_PRIORITY_URGENT_DISPLAY).also { it.start() }
     lateinit var inputSurface: Surface
         private set
     @Volatile private var released = false
 
     fun start() {
+        // Legacy hardware codecs can reject optional profile/level hints for wide QDLink displays.
+        val useHints = !preferPlainLegacyConfig || !codec.name.startsWith("OMX.", ignoreCase = true)
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
@@ -38,11 +41,14 @@ class CarVideoEncoder(
             // Repeating every frame interval can slip copies between AA's frames and overflow the pull queue.
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-            // 1920-wide frames exceed Level 3.1. QDLink 1.9.8 switches to 4.0 there too.
-            val level = if (maxOf(width, height) >= 1920) MediaCodecInfo.CodecProfileLevel.AVCLevel4 else MediaCodecInfo.CodecProfileLevel.AVCLevel31
-            setInteger(MediaFormat.KEY_LEVEL, level)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            if (useHints) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                // 1920-wide frames exceed Level 3.1. QDLink 1.9.8 switches to 4.0 there too.
+                val level = if (maxOf(width, height) >= 1920) MediaCodecInfo.CodecProfileLevel.AVCLevel4
+                    else MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                setInteger(MediaFormat.KEY_LEVEL, level)
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
             // No KEY_PRIORITY / KEY_OPERATING_RATE / QTI low-latency: 1.2.0 added them and two users' encoders
             // then never output a frame, so the car hung on initializing. 1.1.1 ran without them.
         }
@@ -80,6 +86,7 @@ class CarVideoEncoder(
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
+            if (!useHints) throw e
             // Some encoders reject the baseline/level/low-latency hints; retry plain.
             log("encoder configure with hints failed, retrying plain: $e")
             listOf(MediaFormat.KEY_PROFILE, MediaFormat.KEY_LEVEL, MediaFormat.KEY_LOW_LATENCY).forEach { format.removeKey(it) }

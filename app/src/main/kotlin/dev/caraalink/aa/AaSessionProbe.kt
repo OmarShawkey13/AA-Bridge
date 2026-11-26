@@ -127,6 +127,11 @@ class AaSessionProbe(
     var isConnectionActive: Boolean = false
         private set
 
+    /** Monotonic timestamp of the last complete message on this connection, including keepalives. */
+    @Volatile
+    var lastMessageAt: Long = 0L
+        private set
+
     /** Set on the first real video frame; separates "still starting" from "stalled". */
     @Volatile
     var hasReceivedVideo: Boolean = false
@@ -388,6 +393,7 @@ class AaSessionProbe(
 
     /** @return true if a full session ran (handshake + observation) rather than failing. */
     private fun attemptOnce(): Boolean {
+        var keepalive: Thread? = null
         return try {
             val identity = AaIdentity.load(context)
             val s = Socket().apply {
@@ -459,6 +465,7 @@ class AaSessionProbe(
             logger.log("TX AUTH_COMPLETE status=0")
             channel.sendControlPlain(AaFraming.MSG_AUTH_COMPLETE, authResponse)
             lastVideoFrameAt = System.currentTimeMillis() // grace period before the watchdog can call this stale
+            lastMessageAt = android.os.SystemClock.elapsedRealtime()
             isConnectionActive = true
 
             var index = 0
@@ -488,7 +495,22 @@ class AaSessionProbe(
             // session is actually established there's no reason to cap it
             // at all; the cap still protects the pre-streaming phase from
             // hanging indefinitely on a wedged handshake.
-            var lastPingSentAt = System.currentTimeMillis()
+            // The reader blocks on a static screen. Give keepalives their own timer so
+            // they can still prove the peer is alive before the socket's read timeout.
+            keepalive = kotlin.concurrent.thread(name = "AA-keepalive", isDaemon = true) {
+                try {
+                    while (running.get() && activeChannel === channel) {
+                        Thread.sleep(5_000L)
+                        if (!running.get() || activeChannel !== channel) break
+                        val ping = AaProtobuf.Writer().varint(1, System.currentTimeMillis() * 1000).int(2, 0).build()
+                        runCatching { channel.sendControlEncrypted(AaFraming.MSG_PING_REQUEST, ping) }
+                            .onFailure { logger.log("proactive PING_REQUEST send failed: $it") }
+                    }
+                } catch (_: InterruptedException) {
+                    // The connection closed while the timer was waiting.
+                }
+            }
+            var lastNightCheckAt = android.os.SystemClock.elapsedRealtime()
             var nightSensorStarted = false
             var nightSent: Boolean? = null
             fun sendNightIfChanged() {
@@ -502,14 +524,13 @@ class AaSessionProbe(
             }
             while ((running.get() || draining) && (everEstablished || index < config.maxMessages)) {
                 index++
-                if (System.currentTimeMillis() - lastPingSentAt > 5_000) {
-                    lastPingSentAt = System.currentTimeMillis()
-                    val ping = AaProtobuf.Writer().varint(1, lastPingSentAt * 1000).int(2, 0).build()
-                    runCatching { channel.sendControlEncrypted(AaFraming.MSG_PING_REQUEST, ping) }
-                        .onFailure { logger.log("proactive PING_REQUEST send failed: $it") }
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastNightCheckAt > 5_000L) {
+                    lastNightCheckAt = now
                     if (nightSensorStarted) sendNightIfChanged()
                 }
                 val message = channel.receiveMessage()
+                lastMessageAt = android.os.SystemClock.elapsedRealtime()
                 if (message.channelId != AaFraming.CHANNEL_CONTROL) {
                     val chId = AaFraming.controlMessageId(message.payload)
                     val chBody = if (message.payload.size >= 2) message.payload.copyOfRange(2, message.payload.size) else ByteArray(0)
@@ -776,6 +797,7 @@ class AaSessionProbe(
         } finally {
             isConnectionActive = false
             activeChannel = null
+            keepalive?.interrupt()
             cachedCodecConfig = null
             cachedKeyframe = null
             micCapture?.stop()

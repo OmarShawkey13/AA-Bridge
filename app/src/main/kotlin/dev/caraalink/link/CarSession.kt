@@ -29,6 +29,7 @@ class CarSession(
 ) : MirrorHost {
 
     private val logger = DiagnosticLogger(context, "car-session")
+    private val isQdLink = accessory?.manufacturer == QdTransport.MANUFACTURER
     private var transport: CarTransport? = null
     private var config: CaptureConfig? = null
     private var lastBitRate: Int = -1
@@ -69,7 +70,7 @@ class CarSession(
                 accessoryModel = accessory.model, lastError = null)
         }
         features.start()
-        transport = if (accessory.manufacturer == QdTransport.MANUFACTURER) {
+        transport = if (isQdLink) {
             QdTransport(conn, logger, this, ::onTransportClosed).also { it.start() }
         } else {
             AdbTransport(conn, logger, channels(), ::onTransportClosed).also { it.start() }
@@ -99,7 +100,8 @@ class CarSession(
 
     private fun onTransportClosed(reason: String) {
         Log.i(TAG, "transport closed: $reason")
-        release()
+        release(preserveAa = isQdLink && isTransportFailure(reason) &&
+            dev.caraalink.aa.AaSessionProbe.active?.hasReceivedVideo == true)
         ConnectionStateHolder.update { it.copy(phase = ConnectionPhase.ERROR, lastError = reason) }
         onEnded(reason)
     }
@@ -108,7 +110,7 @@ class CarSession(
         transport?.stop("stopped by user") ?: release()
     }
 
-    private fun release() {
+    private fun release(preserveAa: Boolean = false) {
         released = true
         aaWatchdog.removeCallbacksAndMessages(null)
         pollThread?.interrupt()
@@ -116,7 +118,7 @@ class CarSession(
         AndroidAutoServer.cancelNeedsTap(context)
         dev.caraalink.aa.AaReconnectBus.onVideoSettingsChanged = null
         // Closing an Android Auto connection mid-handshake wedges its server ("Already connected" later).
-        if (!keepAndroidAuto) dev.caraalink.aa.AaSessionProbe.active?.stop()
+        if (!keepAndroidAuto && !preserveAa) dev.caraalink.aa.AaSessionProbe.active?.stop()
         aaDecoder?.stop()
         aaDecoder = null
         android.os.Handler(android.os.Looper.getMainLooper()).post { features.stop() }
@@ -239,9 +241,9 @@ class CarSession(
      * reboot on the AA side, a wedged gearhead service, etc.) without
      * throwing anything AaSessionProbe's own reconnect logic would catch --
      * that logic only fires on an actual socket/TLS error. This polls
-     * [AaSessionProbe.lastVideoFrameAt] and, if it's gone stale while the
-     * car is actually showing the AA screen, tears down and restarts the
-     * whole session instead of leaving a dead picture up indefinitely.
+     * video and protocol activity. A static picture can legitimately go
+     * quiet, so an established session also needs to stop sending messages
+     * before we ask it to reconnect.
      */
     private val aaWatchdog = android.os.Handler(android.os.Looper.getMainLooper())
     // Confirmed from a real log: when gearhead's own head-unit-server is
@@ -309,7 +311,10 @@ class CarSession(
                     }
                     val stallThreshold = (AA_WATCHDOG_STALL_MS * (1 shl watchdogRestartStreak.coerceAtMost(3)))
                         .coerceAtMost(AA_WATCHDOG_STALL_MAX_MS)
-                    if (staleMs > stallThreshold) {
+                    val silentMs = android.os.SystemClock.elapsedRealtime() - probe.lastMessageAt
+                    // Android Auto can stop sending video on a static screen while the session
+                    // still replies to pings. Restart only when the protocol is also silent.
+                    if (staleMs > stallThreshold && silentMs >= AA_WATCHDOG_MESSAGE_SILENCE_MS) {
                         logger.log("AA watchdog: no video frame in ${staleMs}ms (threshold ${stallThreshold}ms, " +
                             "streak $watchdogRestartStreak) -- restarting session")
                         dev.caraalink.diagnostics.PerfStats.aaReconnects++
@@ -352,26 +357,34 @@ class CarSession(
         // A restart dismisses the old presentation while staying in AA; only a real exit
         // (showStatus sets mode away from AA first) should stop the probe in onSurface(null).
         val myProbe = dev.caraalink.aa.AaSessionProbe.active
+        var attachedSink: ((Long, ByteArray) -> Unit)? = null
+        var attachedDecoder: dev.caraalink.aa.AaVideoDecoder? = null
         display.showAa(
             videoWidth = config.resolution.width,
             videoHeight = config.resolution.height,
             widthMargin = config.widthMargin,
             heightMargin = config.heightMargin,
             onSurface = { surface ->
-                if (surface != null) {
+                if (surface != null && !released) {
                     val dec = dev.caraalink.aa.AaVideoDecoder(config.resolution.width, config.resolution.height)
                     dec.start(surface)
                     aaDecoder = dec
-                    myProbe?.attachVideoSink { ts, nal -> aaDecoder?.feed(ts, nal) }
+                    attachedDecoder = dec
+                    val sink: (Long, ByteArray) -> Unit = { ts, nal -> dec.feed(ts, nal) }
+                    attachedSink = sink
+                    myProbe?.attachVideoSink(sink)
                 } else {
+                    if (myProbe != null && myProbe.videoSink === attachedSink) myProbe.videoSink = null
+                    attachedSink = null
                     // End the session for real when leaving AA, not on a restart's teardown.
-                    if (display.mode != dev.caraalink.video.CarDisplay.Mode.AA &&
+                    if (!released && display.mode != dev.caraalink.video.CarDisplay.Mode.AA &&
                         dev.caraalink.aa.AaSessionProbe.active === myProbe
                     ) {
                         myProbe?.stop()
                     }
-                    aaDecoder?.stop()
-                    aaDecoder = null
+                    attachedDecoder?.stop()
+                    if (aaDecoder === attachedDecoder) aaDecoder = null
+                    attachedDecoder = null
                 }
             },
             onTouch = { pointers, actionIndex, action ->
@@ -405,11 +418,14 @@ class CarSession(
         }
         lastBitRate = bitRate
         encoder?.release()
-        val enc = CarVideoEncoder(config.encodeWidth, config.encodeHeight, fps, bitRate, ::onEncodedFrame, logger::log)
+        encoder = null
+        val enc = CarVideoEncoder(config.encodeWidth, config.encodeHeight, fps, bitRate, ::onEncodedFrame, logger::log,
+            preferPlainLegacyConfig = isQdLink)
         try {
             enc.start()
         } catch (e: Exception) {
             logger.log("encoder start failed: $e")
+            enc.release()
             return
         }
         synchronized(frameLock) {
@@ -558,6 +574,9 @@ class CarSession(
     }
 
     companion object {
+        internal fun isTransportFailure(reason: String): Boolean =
+            reason.startsWith("read failed") || reason.startsWith("write failed") || reason.startsWith("watchdog:")
+
         private const val TAG = "CarSession"
         private const val APPSTATUS_BACKGROUND = 0x20030
         private const val MAX_PULL_QUEUE = 2
@@ -566,6 +585,7 @@ class CarSession(
         private const val MAX_PUSH_LAG_MS = 150L
         private const val AA_WATCHDOG_CHECK_MS = 5_000L
         private const val AA_WATCHDOG_STALL_MS = 10_000L
+        private const val AA_WATCHDOG_MESSAGE_SILENCE_MS = 15_000L
         private const val AA_WATCHDOG_STARTUP_MS = 60_000L
         private const val AA_WATCHDOG_STALL_MAX_MS = 60_000L
         private const val SERVER_POLL_MS = 2_000L

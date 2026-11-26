@@ -6,7 +6,18 @@ import dev.caraalink.connection.WirelessPhase
 import dev.caraalink.wireless.RememberedCar
 import dev.caraalink.connection.ConnectionPhase
 
-enum class HomeState { READY, NEEDS_TAP, CONNECTED, SEARCHING, CONNECTING, NOT_FOUND, WIFI_OFF }
+enum class HomeState { READY, NEEDS_TAP, CONNECTED, SEARCHING, CONNECTING, RECONNECTING, NOT_FOUND, WIFI_OFF }
+
+fun homeState(serverRunning: Boolean, snapshot: ConnectionSnapshot): HomeState {
+    if (snapshot.link == CarLink.CABLE) {
+        when (snapshot.phase) {
+            ConnectionPhase.RECONNECTING -> return HomeState.RECONNECTING
+            ConnectionPhase.ATTACHED -> if (serverRunning) return HomeState.CONNECTING
+            else -> Unit
+        }
+    }
+    return homeState(serverRunning, snapshot.phase.isCarConnected(), snapshot.wireless)
+}
 
 /** The server comes first: without it nothing works, car or not. */
 fun homeState(serverRunning: Boolean, carConnected: Boolean, wireless: WirelessPhase = WirelessPhase.IDLE): HomeState = when {

@@ -171,6 +171,4 @@ object AppSettings {
             else -> AaAudioRoute.PHONE_DIRECT
         }
 
-    fun updateAutoCheck(context: Context): Boolean =
-        prefs(context).getBoolean("update_auto_check", true)
 }
